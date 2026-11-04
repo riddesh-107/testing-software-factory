@@ -1,0 +1,5 @@
+# Never commit real secrets
+secrets.json
+.aws-sam/
+out.json
+__pycache__/

@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Error pipeline - CloudWatch error log -> extractor
+  (parse, dedup, GitHub code context, Groq LLM) -> Slack.
+
+Parameters:
+  SecretName:
+    Type: String
+    Default: error-pipeline/secrets
+    Description: Secrets Manager secret holding GITHUB_TOKEN, GROQ_API_KEY and SLACK_WEBHOOK_URL.
+  GithubRepo:
+    Type: String
+    Default: riddesh-107/Auto-Migration
+  GithubRef:
+    Type: String
+    Default: main
+    Description: Branch, tag or commit SHA to read source code from.
+  RepoBasePath:
+    Type: String
+    Default: ""
+    Description: >
+      Folder inside the repo that contains this project, with a trailing slash
+      (e.g. "aws-error-pipeline/"). Leave empty if the project is at the repo root.
+  GroqModel:
+    Type: String
+    Default: llama-3.3-70b-versatile
+  DedupTtlSeconds:
+    Type: Number
+    Default: 300
+    Description: Identical errors within this window are reported once. 0 disables dedup.
+  ErrorFilterPattern:
+    Type: String
+    Default: "?ERROR ?Exception ?Traceback"
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+
+Resources:
+  # ---------------------------------------------------------------- 1. generator
+  ErrorGeneratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-error-generator"
+      CodeUri: functions/error_generator/
+      Handler: app.lambda_handler
+      Timeout: 10
+
+  # Created explicitly so the subscription filter can attach before the first run.
+  ErrorGeneratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-error-generator"
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------- dedup store
+  DedupTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  # ---------------------------------------------------------------- 2. extractor
+  # Parse -> dedup -> GitHub code -> Groq -> Slack, all in one function.
+  ErrorExtractorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-error-extractor"
+      CodeUri: functions/error_extractor/
+      Handler: app.lambda_handler
+      Timeout: 120
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0   # a retry would post a duplicate Slack message
+      Environment:
+        Variables:
+          DEDUP_TABLE: !Ref DedupTable
+          DEDUP_TTL_SECONDS: !Ref DedupTtlSeconds
+          SECRET_NAME: !Ref SecretName
+          GITHUB_REPO: !Ref GithubRepo
+          GITHUB_REF: !Ref GithubRef
+          GROQ_MODEL: !Ref GroqModel
+          # Which repo folder holds the code of each monitored Lambda (by log group).
+          SOURCE_MAP: !Sub '{"/aws/lambda/${AWS::StackName}-error-generator": "${RepoBasePath}functions/error_generator/"}'
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref DedupTable
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${SecretName}-*"
+      Events:
+        GeneratorErrors:
+          Type: CloudWatchLogs
+          Properties:
+            LogGroupName: !Ref ErrorGeneratorLogGroup
+            FilterPattern: !Ref ErrorFilterPattern
+
+Outputs:
+  GeneratorFunction:
+    Value: !Ref ErrorGeneratorFunction
+  ExtractorFunction:
+    Value: !Ref ErrorExtractorFunction
+  MonitoredLogGroup:
+    Value: !Ref ErrorGeneratorLogGroup
